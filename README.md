@@ -13,13 +13,27 @@ npx playwright install chromium
 # Terminal 1: the local mock retailer ("PokéMall")
 npm run mock-retailer            # http://127.0.0.1:4310
 
-# Terminal 2: run the sandbox demo — full autonomous checkout against the mock
-npm run demo:sandbox
+# Terminal 2: run a FLEET of monitoring agents with a LIVE dashboard
+npm run watch                    # opens http://127.0.0.1:4320 — one live card per agent
+#   …or a bounded demo that exits on its own:
+npm run watch:demo
 
-# Inspect what happened
+# Or a single one-shot autonomous checkout against the mock
+npm run demo:sandbox
 npm run report                   # order-simulation report from SQLite
-npm run dashboard                # http://127.0.0.1:4320 — attempts, orders, every policy decision
 ```
+
+### Live multi-agent dashboard
+
+`npm run watch` starts one long-lived agent per (watchlist item × retailer) and
+serves a real-time dashboard. Each agent card streams its current phase
+(monitoring → cooldown → checkout → done / **handoff** / blocked), product,
+price, availability, cycle count and a live countdown to the next check, with an
+event feed on the side. Agents that find stock on a third-party retailer surface
+an **"Open & checkout →"** button — the agent gets you to the front of the line
+fast; you complete the purchase. Agents in sandbox/owned/API modes complete
+checkout autonomously and the card goes green. Status streams over SSE
+(`/events`); see [docs/dashboard.md](docs/dashboard.md).
 
 The demo watches a Pokémon TCG watchlist ([examples/watchlist.sandbox.yaml](examples/watchlist.sandbox.yaml)), finds the *Scarlet & Violet 151 Elite Trainer Box* on the mock store, validates price/quantity/spending limits, adds to cart, fills test shipping and **test payment fixtures**, places the order, captures the confirmation, notifies you, and records everything — states, screenshots, metrics and every policy decision — in `data/pokebot.sqlite`.
 

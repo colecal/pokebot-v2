@@ -19,6 +19,8 @@
     "dashboard": "tsx apps/local-dashboard/src/server.ts",
     "cli": "tsx apps/cli/src/main.ts",
     "demo:sandbox": "tsx apps/cli/src/main.ts run --watchlist examples/watchlist.sandbox.yaml",
+    "watch": "tsx apps/cli/src/main.ts watch --watchlist examples/watchlist.fleet.yaml",
+    "watch:demo": "tsx apps/cli/src/main.ts watch --watchlist examples/watchlist.fleet.yaml --cooldown 20 --cycles 3",
     "report": "tsx packages/evaluation/src/report-cli.ts"
   },
   "engines": {

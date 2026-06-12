@@ -20,7 +20,7 @@ import {
 import { CheckoutStateMachine, SpendingTracker, type CheckoutState } from '@pokebot/checkout';
 import { MockCommerceApiProvider, ScopedCommerceClient, type CommerceApiProvider } from '@pokebot/commerce-api';
 import { Notifier, type ChannelName } from '@pokebot/notifications';
-import { Logger, MetricsRegistry, newAttemptId, newTraceId } from '@pokebot/observability';
+import { AgentStatusHub, Logger, MetricsRegistry, newAttemptId, newTraceId, type AgentPhase, type AgentStatus } from '@pokebot/observability';
 import { TEST_CARD_VISA_OK, TEST_SHIPPING } from '@pokebot/payment-fixtures';
 import { Store } from '@pokebot/persistence';
 import { dollarsToCents, type WatchlistFile, type WatchlistItem } from '@pokebot/watchlists';
@@ -35,6 +35,46 @@ export interface OrchestratorDeps {
   notifier: Notifier;
   logger: Logger;
   metrics: MetricsRegistry;
+  /** Optional live-status sink for the multi-agent dashboard. */
+  statusHub?: AgentStatusHub;
+}
+
+/** Per-attempt reporting context supplied by the supervisor for the dashboard. */
+export interface ReportingContext {
+  agentId?: string;
+  cycles?: number;
+}
+
+/** Bound reporter handed to the flow methods so they can emit live status/events. */
+export interface AgentReporter {
+  status(partial: Partial<AgentStatus>): void;
+  event(type: string, message: string, url?: string): void;
+}
+
+/** Maps a fine-grained checkout state to a coarse dashboard phase. */
+export function phaseForState(state: CheckoutState): AgentPhase {
+  switch (state) {
+    case 'DONE':
+      return 'done';
+    case 'FAILED':
+      return 'error';
+    case 'BLOCKED_BY_POLICY':
+      return 'blocked';
+    case 'NEEDS_HUMAN_ACTION':
+      return 'handoff';
+    case 'INIT':
+    case 'LOAD_WATCHLIST':
+    case 'SELECT_RETAILER':
+    case 'VERIFY_POLICY_MODE':
+    case 'SEARCH_PRODUCT':
+    case 'OPEN_PRODUCT_PAGE':
+    case 'CHECK_AVAILABILITY':
+    case 'VALIDATE_PRICE':
+    case 'VALIDATE_QUANTITY':
+      return 'monitoring';
+    default:
+      return 'checkout';
+  }
 }
 
 export interface OrchestratorOptions {
@@ -87,6 +127,11 @@ export class AgentOrchestrator {
     });
   }
 
+  /** Whether an adapter is registered for the given retailer. */
+  hasAdapter(retailerId: string): boolean {
+    return this.deps.registry.has(retailerId);
+  }
+
   /** Crash recovery: close out interrupted attempts, honestly marked. */
   recoverInterrupted(): string[] {
     const interrupted = this.deps.store.listResumableAttempts();
@@ -116,13 +161,51 @@ export class AgentOrchestrator {
     return summaries;
   }
 
-  async runItem(item: WatchlistItem, retailerId: string, file: WatchlistFile): Promise<AttemptSummary> {
+  /** Stable agent id used to correlate dashboard status across monitor cycles. */
+  static agentId(itemId: string, retailerId: string): string {
+    return `${itemId}::${retailerId}`;
+  }
+
+  private report(agentId: string | undefined, partial: Parameters<AgentStatusHub['upsert']>[1]): void {
+    if (agentId && this.deps.statusHub) this.deps.statusHub.upsert(agentId, partial);
+  }
+
+  private reportEvent(agentId: string | undefined, type: string, message: string, url?: string): void {
+    if (agentId && this.deps.statusHub) this.deps.statusHub.event(agentId, type, message, url);
+  }
+
+  async runItem(item: WatchlistItem, retailerId: string, file: WatchlistFile, reporting: ReportingContext = {}): Promise<AttemptSummary> {
     const adapter = this.deps.registry.get(retailerId);
     const caps = adapter.capabilities;
     const traceId = newTraceId();
     const attemptId = newAttemptId();
     const logger = this.deps.logger.child({ trace_id: traceId, attempt_id: attemptId, retailer: retailerId });
     const channels = item.notification_channels as ChannelName[];
+    const agentId = reporting.agentId ?? AgentOrchestrator.agentId(item.id, retailerId);
+    const cycles = reporting.cycles ?? 0;
+
+    // Identity fields only — volatile fields (productUrl, price, availability)
+    // are reported separately so the hub's merge keeps the latest discovered
+    // values instead of being reset on every status update.
+    const baseStatus = {
+      watchlistItemId: item.id,
+      productName: item.product_name,
+      retailerId,
+      retailerName: caps.display_name,
+      mode: item.mode,
+      cycles,
+      traceId,
+    };
+    this.report(agentId, {
+      ...baseStatus,
+      phase: 'monitoring',
+      state: 'INIT',
+      ...(item.product_url ? { productUrl: item.product_url } : {}),
+    });
+    const reporter: AgentReporter = {
+      status: (partial) => this.report(agentId, { ...baseStatus, ...partial }),
+      event: (type, message, url) => this.reportEvent(agentId, type, message, url),
+    };
 
     const tracker = new SpendingTracker(
       {
@@ -158,12 +241,24 @@ export class AgentOrchestrator {
       this.deps.store.updateAttemptState(attemptId, change.to);
       logger.info('state transition', { from: change.from, to: change.to, note: change.note });
       this.deps.metrics.increment('checkout_state_transitions_total', { to: change.to });
+      this.report(agentId, { ...baseStatus, phase: phaseForState(change.to), state: change.to });
     });
 
     const finish = (outcome: string, detail?: string, extra?: Partial<AttemptSummary>): AttemptSummary => {
       this.deps.store.updateAttemptState(attemptId, sm.state, { outcome, outcome_detail: detail });
       this.deps.metrics.increment('attempts_total', { outcome, mode: item.mode, retailer: retailerId });
       logger.info('attempt finished', { outcome, detail, final_state: sm.state });
+      // An agent that handed off to a human stays visibly in 'handoff' so the
+      // dashboard keeps showing the "open & checkout" call to action.
+      const phase = outcome === 'awaiting_human' || outcome === 'human_completed_unconfirmed' ? 'handoff' : phaseForState(sm.state);
+      this.report(agentId, {
+        ...baseStatus,
+        phase,
+        state: sm.state,
+        lastOutcome: outcome,
+        ...(extra?.totalCents !== undefined ? { priceCents: extra.totalCents } : {}),
+      });
+      this.reportEvent(agentId, `outcome_${outcome}`, `${outcome}${detail ? `: ${detail}` : ''}`, item.product_url);
       return {
         attemptId,
         traceId,
@@ -207,9 +302,9 @@ export class AgentOrchestrator {
 
       let summary: AttemptSummary;
       if (item.mode === 'approved_api_autonomous') {
-        summary = await this.runApiCheckout(item, sm, tracker, policyCtx, attemptId, traceId, channels, finish);
+        summary = await this.runApiCheckout(item, sm, tracker, policyCtx, attemptId, traceId, channels, finish, reporter);
       } else {
-        summary = await this.runBrowserFlow(item, adapter, sm, tracker, policyCtx, attemptId, traceId, channels, finish, logger);
+        summary = await this.runBrowserFlow(item, adapter, sm, tracker, policyCtx, attemptId, traceId, channels, finish, logger, reporter);
       }
       breaker.recordSuccess();
       return summary;
@@ -246,6 +341,7 @@ export class AgentOrchestrator {
     channels: ChannelName[],
     finish: (outcome: string, detail?: string, extra?: Partial<AttemptSummary>) => AttemptSummary,
     logger: Logger,
+    reporter: AgentReporter,
   ): Promise<AttemptSummary> {
     const caps = adapter.capabilities;
     const { browser, context } = await launchBrowser({ headless: this.options.headless ?? true });
@@ -305,12 +401,14 @@ export class AgentOrchestrator {
         availability = await adapter.checkAvailability(pcp);
       }
       this.deps.store.recordSnapshot({ retailer_id: caps.retailer_id, product_id: product.id, availability, trace_id: traceId });
+      reporter.status({ availability, productUrl: product.url });
       if (availability === 'out_of_stock' || availability === 'unknown') {
         sm.transition('SEND_NOTIFICATION', `availability=${availability}`);
         sm.transition('RECORD_RESULT');
         sm.transition('DONE');
         return finish('not_available', `availability: ${availability}`);
       }
+      reporter.event('in_stock', `In stock at ${caps.display_name} (${availability})`, product.url);
       await this.deps.notifier.notify(channels, {
         event: 'in_stock',
         title: `In stock: ${product.name}`,
@@ -347,6 +445,7 @@ export class AgentOrchestrator {
         });
       }
       product.priceCents = priceCents;
+      reporter.status({ priceCents, availability });
       if (!tracker.priceOk(priceCents)) {
         sm.transition('SEND_NOTIFICATION', 'price above limit');
         await this.deps.notifier.notify(channels, {
@@ -370,6 +469,7 @@ export class AgentOrchestrator {
       if (!autonomous || item.require_manual_review) {
         sm.transition('NEEDS_HUMAN_ACTION', item.require_manual_review ? 'manual review required by watchlist' : 'third-party retailer: human completes checkout');
         this.deps.metrics.increment('human_handoffs_total', { retailer: caps.retailer_id });
+        reporter.event('handoff', `Ready for you: ${product.name} in stock at ${caps.display_name} ($${(priceCents / 100).toFixed(2)}) — open to checkout`, product.url);
         await this.deps.notifier.notify(channels, {
           event: 'human_action_required',
           title: `Action needed: ${product.name}`,
@@ -523,6 +623,7 @@ export class AgentOrchestrator {
     traceId: string,
     channels: ChannelName[],
     finish: (outcome: string, detail?: string, extra?: Partial<AttemptSummary>) => AttemptSummary,
+    reporter: AgentReporter,
   ): Promise<AttemptSummary> {
     const provider = this.options.apiProvider ?? new MockCommerceApiProvider();
     const client = new ScopedCommerceClient(provider, this.deps.engine, policyCtx);
@@ -546,6 +647,9 @@ export class AgentOrchestrator {
       sm.transition('DONE');
       return finish('not_available', 'API inventory unavailable');
     }
+
+    reporter.status({ availability: 'in_stock', priceCents: product.priceCents });
+    reporter.event('in_stock', `Available via official API: ${product.name} ($${(product.priceCents / 100).toFixed(2)})`);
 
     sm.transition('VALIDATE_PRICE');
     if (!tracker.priceOk(product.priceCents)) {

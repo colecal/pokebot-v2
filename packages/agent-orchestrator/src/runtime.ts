@@ -14,7 +14,7 @@ import {
   EmailStubChannel,
   Notifier,
 } from '@pokebot/notifications';
-import { Logger, MetricsRegistry, metrics as defaultMetrics } from '@pokebot/observability';
+import { AgentStatusHub, Logger, MetricsRegistry, metrics as defaultMetrics } from '@pokebot/observability';
 import { Store } from '@pokebot/persistence';
 import { AgentOrchestrator, type OrchestratorOptions } from './orchestrator.js';
 
@@ -25,6 +25,8 @@ export interface RuntimeConfig {
   mockRetailerUrl?: string;
   ownedStores?: OwnedStoreConfig[];
   orchestrator?: OrchestratorOptions;
+  /** Share a status hub (so a dashboard in the same process sees live updates). */
+  statusHub?: AgentStatusHub;
 }
 
 export interface Runtime {
@@ -35,6 +37,7 @@ export interface Runtime {
   notifier: Notifier;
   logger: Logger;
   metrics: MetricsRegistry;
+  statusHub: AgentStatusHub;
 }
 
 /** Wires the full agent runtime with default adapters and channels. */
@@ -56,6 +59,7 @@ export function createRuntime(config: RuntimeConfig = {}): Runtime {
   notifier.register(new EmailStubChannel(logger));
   notifier.register(new DiscordStubChannel(logger));
 
-  const orchestrator = new AgentOrchestrator({ registry, engine, store, notifier, logger, metrics }, config.orchestrator);
-  return { orchestrator, registry, engine, store, notifier, logger, metrics };
+  const statusHub = config.statusHub ?? new AgentStatusHub();
+  const orchestrator = new AgentOrchestrator({ registry, engine, store, notifier, logger, metrics, statusHub }, config.orchestrator);
+  return { orchestrator, registry, engine, store, notifier, logger, metrics, statusHub };
 }
