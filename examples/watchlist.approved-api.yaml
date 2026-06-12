@@ -1,0 +1,21 @@
+# Approved official-API mode: purchases flow through a retailer-sanctioned
+# commerce API. Only actions covered by granted_scopes are permitted (POL-030),
+# and price/quantity/spending limits are enforced on orders:create.
+version: 1
+approved_api:
+  provider: mock_commerce_api
+  granted_scopes: ["products:read", "inventory:read", "orders:create"]
+items:
+  - id: api-151-etb
+    product_name: Scarlet & Violet 151 Elite Trainer Box
+    keywords: ["151"]
+    retailer_ids: [approved_api]
+    sku: PKM-151-ETB
+    max_price: 60.00
+    max_quantity: 1
+    priority: 1
+    mode: approved_api_autonomous
+    notification_channels: [console]
+    require_manual_review: false
+    spending_limit: 120.00
+    cooldown_minutes: 30

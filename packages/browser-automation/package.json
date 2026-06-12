@@ -1,0 +1,13 @@
+{
+  "name": "@pokebot/browser-automation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@pokebot/observability": "*",
+    "@pokebot/policy-engine": "*",
+    "playwright": "1.56.1"
+  }
+}

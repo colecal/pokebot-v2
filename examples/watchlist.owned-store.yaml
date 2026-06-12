@@ -1,0 +1,26 @@
+# Owned-store autonomy: requires proof of control. The agent only acts when
+# POKEBOT_OWNED_STORE_TOKEN is set and (optionally) matches the pinned SHA-256,
+# and only against hosts in owned_store.domains.
+version: 1
+owned_store:
+  domains: ["shop.example-store-i-own.test", "127.0.0.1"]
+  proof_of_control:
+    method: env_token
+    env_var: POKEBOT_OWNED_STORE_TOKEN
+    # sha256 of the expected token; generate with:
+    #   node -e "console.log(require('crypto').createHash('sha256').update(process.env.POKEBOT_OWNED_STORE_TOKEN).digest('hex'))"
+    expected_token_sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+  production_payment_approved: false
+items:
+  - id: my-store-151
+    product_name: Scarlet & Violet 151 Elite Trainer Box
+    keywords: ["151", "elite trainer box"]
+    retailer_ids: [my_owned_store]
+    max_price: 60.00
+    max_quantity: 2
+    priority: 1
+    mode: owned_store_autonomous
+    notification_channels: [console, email]
+    require_manual_review: false
+    spending_limit: 200.00
+    cooldown_minutes: 15

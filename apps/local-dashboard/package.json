@@ -1,0 +1,13 @@
+{
+  "name": "@pokebot/local-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/server.ts",
+  "dependencies": {
+    "@pokebot/evaluation": "*",
+    "@pokebot/observability": "*",
+    "@pokebot/persistence": "*",
+    "express": "^5.1.0"
+  }
+}
