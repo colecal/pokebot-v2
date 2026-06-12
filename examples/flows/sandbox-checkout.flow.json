@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "name": "sandbox-checkout",
+  "target": {
+    "base_url": "http://127.0.0.1:4310",
+    "i_own_this": true
+  },
+  "payment_fixture": {
+    "card": "4242424242424242",
+    "expiry": "12/30",
+    "cvc": "123"
+  },
+  "steps": [
+    { "type": "goto", "url": "http://127.0.0.1:4310/product/queue-gated" },
+    { "type": "assertText", "text": "Prismatic Evolutions" },
+    { "type": "fill", "selector": "#quantity", "value": "1", "secret": false },
+    { "type": "click", "selector": "#add-to-cart" },
+    { "type": "waitFor", "selector": "#cart-total" },
+    { "type": "goto", "url": "http://127.0.0.1:4310/checkout" },
+    { "type": "advanceQueue", "advanceSelector": "#queue-advance", "queueSelector": "[data-mock-queue]", "maxAdvances": 20, "pollMs": 200 },
+    { "type": "waitFor", "selector": "form[data-mock-shipping]" },
+    { "type": "fill", "selector": "#ship-name", "value": "Ada Tester", "secret": false },
+    { "type": "fill", "selector": "#ship-address", "value": "1 Test Way", "secret": false },
+    { "type": "fill", "selector": "#ship-city", "value": "Viridian", "secret": false },
+    { "type": "fill", "selector": "#ship-state", "value": "KA", "secret": false },
+    { "type": "fill", "selector": "#ship-zip", "value": "00001", "secret": false },
+    { "type": "fill", "selector": "#ship-country", "value": "US", "secret": false },
+    { "type": "click", "selector": "#shipping-continue" },
+    { "type": "enterPayment", "cardSelector": "#card-number", "expirySelector": "#card-expiry", "cvcSelector": "#card-cvc", "submitSelector": "#payment-continue" },
+    { "type": "waitFor", "selector": "#order-total" },
+    { "type": "placeOrder", "selector": "#place-order", "confirmationSelector": "[data-mock-confirmation]" },
+    { "type": "assertText", "text": "Order confirmed" },
+    { "type": "screenshot", "label": "confirmation" }
+  ]
+}

@@ -1,11 +1,11 @@
-import { createInterface } from 'node:readline/promises';
-import { createRuntime, formatHandoffPanel, Supervisor, type HandoffHandler } from '@pokebot/agent-orchestrator';
+import { FlowBuilder, FlowRunner, authorizeTarget, describeStep } from '@pokebot/flow-builder';
+import { AgentStatusHub, Logger, metrics } from '@pokebot/observability';
+import { Store } from '@pokebot/persistence';
 import { createDashboardApp } from '@pokebot/local-dashboard';
-import { buildSimulationReport, formatReport } from '@pokebot/evaluation';
-import { loadWatchlist } from '@pokebot/watchlists';
 
-function parseArgs(argv: string[]): { command: string; flags: Map<string, string | boolean> } {
+function parseArgs(argv: string[]): { command: string; positional: string[]; flags: Map<string, string | boolean> } {
   const [command = 'help', ...rest] = argv;
+  const positional: string[] = [];
   const flags = new Map<string, string | boolean>();
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
@@ -18,101 +18,35 @@ function parseArgs(argv: string[]): { command: string; flags: Map<string, string
       } else {
         flags.set(key, true);
       }
+    } else {
+      positional.push(arg);
     }
   }
-  return { command, flags };
+  return { command, positional, flags };
 }
 
-function interactiveHandoffHandler(): HandoffHandler {
-  return async (req) => {
-    // eslint-disable-next-line no-console
-    console.log(formatHandoffPanel(req));
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await rl.question('Type "done" once you completed the step manually, or press Enter to skip: ');
-    rl.close();
-    return answer.trim().toLowerCase() === 'done' ? 'completed' : 'skipped';
-  };
-}
+const HELP = `pokebot — interactive Playwright automation builder
 
-const HELP = `pokebot — compliance-first autonomous shopping agent
+Automation is authored as a FLOW: an ordered list of steps you program
+interactively in a live browser (click, fill, wait, advance queue, enter
+payment, place order, or hand a page to Claude+Playwright via a prompt step).
 
 Usage:
-  pokebot watch --watchlist <file> [--port <n>] [--cooldown <seconds>] [--cycles <n>] [--headed] [--db <path>]
-                                                 # run a fleet of monitoring agents + live dashboard
-  pokebot run --watchlist <file> [--db <path>] [--headed] [--interactive] [--promo <code>] [--polls <n>]
-  pokebot report [--db <path>]
-  pokebot recover --watchlist <file> [--db <path>]   # close out interrupted attempts, then re-run
+  pokebot build --name <name> --url <baseUrl> [--headless]
+      Launch a browser + REPL; each command appends and runs a step, then 'save'.
 
-Modes are configured per watchlist item (mode: sandbox_autonomous |
-owned_store_autonomous | approved_api_autonomous | third_party_user_assisted).
-Autonomous checkout only ever runs against mock retailers, proof-of-controlled
-owned stores, or scoped official APIs. Third-party retailers monitor stock and
-hand off to a human at login/CAPTCHA/queue/payment/purchase.`;
+  pokebot run <flow.json> [--headless] [--dashboard] [--port 4320]
+      Replay a saved flow. With --dashboard, serve a live view of each step.
 
-async function runWatch(flags: Map<string, string | boolean>, dbPath: string): Promise<void> {
-  const watchlistPath = flags.get('watchlist') as string | undefined;
-  if (!watchlistPath) throw new Error('--watchlist <file> is required');
-  const file = loadWatchlist(watchlistPath);
-  const port = Number(flags.get('port') ?? 4320);
+  pokebot show <flow.json>
+      Print the steps and the authorization status of the target.
 
-  const runtime = createRuntime({
-    dbPath,
-    orchestrator: {
-      headless: !flags.get('headed'),
-      artifactsDir: 'artifacts/screenshots',
-      // In monitoring mode each cycle re-checks stock once; cooldown handles cadence.
-      maxAvailabilityPolls: 1,
-    },
-  });
-  runtime.orchestrator.recoverInterrupted();
-
-  const app = createDashboardApp({ hub: runtime.statusHub, store: runtime.store, metrics: runtime.metrics });
-  const server = app.listen(port, '127.0.0.1', () => {
-    // eslint-disable-next-line no-console
-    console.log(`\n  📊 Live dashboard: http://127.0.0.1:${port}\n`);
-  });
-
-  const cooldownSec = flags.get('cooldown') ? Number(flags.get('cooldown')) : undefined;
-  const supervisor = new Supervisor(runtime.orchestrator, runtime.statusHub, runtime.logger, {
-    cooldownMs: cooldownSec !== undefined ? cooldownSec * 1000 : undefined,
-    maxCyclesPerAgent: flags.get('cycles') ? Number(flags.get('cycles')) : undefined,
-    startStaggerMs: 200,
-  });
-
-  let shuttingDown = false;
-  const shutdown = (): void => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    // eslint-disable-next-line no-console
-    console.log('\nStopping agents…');
-    supervisor.stop();
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-
-  const records = await supervisor.run(file);
-  // eslint-disable-next-line no-console
-  console.log('\n=== Fleet summary ===');
-  for (const r of records) {
-    // eslint-disable-next-line no-console
-    console.log(`${r.itemId} @ ${r.retailerId} -> ${r.finalOutcome} (${r.cycles} cycle${r.cycles === 1 ? '' : 's'})`);
-  }
-  runtime.store.saveMetricsSnapshot(runtime.metrics.snapshot());
-
-  if (flags.get('cycles') || cooldownSec !== undefined) {
-    // Bounded run (tests/demos): close out and exit.
-    server.close();
-    runtime.store.close();
-    return;
-  }
-  // Unbounded run: keep the dashboard alive after agents settle so you can inspect it.
-  // eslint-disable-next-line no-console
-  console.log('\nAgents settled. Dashboard still live — press Ctrl+C to exit.');
-}
+Autonomous purchase steps (advance queue / payment / place order) run freely
+against localhost and sandboxes; against an external host they require you to
+declare ownership (the 'own' command) and set POKEBOT_FLOW_TOKEN.`;
 
 async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv.slice(2));
-  const dbPath = (flags.get('db') as string) ?? 'data/pokebot.sqlite';
+  const { command, positional, flags } = parseArgs(process.argv.slice(2));
 
   if (command === 'help' || command === '--help') {
     // eslint-disable-next-line no-console
@@ -120,52 +54,72 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === 'watch') {
-    await runWatch(flags, dbPath);
-    return;
-  }
-
-  if (command === 'report') {
-    const { store, metrics } = createRuntime({ dbPath, silentLogs: true });
+  if (command === 'build') {
+    const name = (flags.get('name') as string) ?? `flow-${Date.now()}`;
+    const url = flags.get('url') as string | undefined;
+    if (!url) throw new Error('--url <baseUrl> is required');
+    const builder = new FlowBuilder({ name, baseUrl: url, headless: Boolean(flags.get('headless')) });
+    const flow = await builder.start();
     // eslint-disable-next-line no-console
-    console.log(formatReport(buildSimulationReport(store, metrics)));
-    store.close();
+    console.log(`\nFinished. Flow "${flow.name}" has ${flow.steps.length} step(s).`);
     return;
   }
 
-  if (command === 'run' || command === 'recover') {
-    const watchlistPath = flags.get('watchlist') as string | undefined;
-    if (!watchlistPath) throw new Error('--watchlist <file> is required');
-    const file = loadWatchlist(watchlistPath);
-    const runtime = createRuntime({
-      dbPath,
-      orchestrator: {
-        headless: !flags.get('headed'),
-        artifactsDir: 'artifacts/screenshots',
-        promoCode: flags.get('promo') as string | undefined,
-        maxAvailabilityPolls: Number(flags.get('polls') ?? 1),
-        handoffHandler: flags.get('interactive') ? interactiveHandoffHandler() : undefined,
-      },
-    });
+  if (command === 'show') {
+    const path = positional[0];
+    if (!path) throw new Error('usage: pokebot show <flow.json>');
+    const flow = FlowBuilder.loadFlow(path);
+    const auth = authorizeTarget(flow);
+    // eslint-disable-next-line no-console
+    console.log(`Flow "${flow.name}" → ${flow.target.base_url}`);
+    // eslint-disable-next-line no-console
+    console.log(`Authorization: ${auth.authorized ? 'AUTHORIZED' : 'NOT AUTHORIZED'} — ${auth.reason}\n`);
+    // eslint-disable-next-line no-console
+    console.log(flow.steps.map((s, i) => describeStep(s, i)).join('\n') || '(no steps)');
+    return;
+  }
 
-    const recovered = runtime.orchestrator.recoverInterrupted();
-    if (recovered.length > 0) {
-      runtime.logger.info('closed interrupted attempts from previous run', { count: recovered.length });
+  if (command === 'run') {
+    const path = positional[0];
+    if (!path) throw new Error('usage: pokebot run <flow.json> [--dashboard]');
+    const flow = FlowBuilder.loadFlow(path);
+    const logger = new Logger({ filePath: 'artifacts/logs/flow.jsonl' });
+    const hub = new AgentStatusHub();
+
+    let close: (() => void) | undefined;
+    if (flags.get('dashboard')) {
+      const port = Number(flags.get('port') ?? 4320);
+      const store = new Store(':memory:');
+      const server = createDashboardApp({ hub, store, metrics }).listen(port, '127.0.0.1', () => {
+        // eslint-disable-next-line no-console
+        console.log(`\n  📊 Live flow dashboard: http://127.0.0.1:${port}\n`);
+      });
+      close = () => {
+        server.close();
+        store.close();
+      };
     }
 
-    const summaries = await runtime.orchestrator.runWatchlist(file);
+    const runner = new FlowRunner({ headless: !flags.get('headed'), statusHub: hub, onUnauthorized: () => 'pause' });
+    const result = await runner.run(flow);
+
     // eslint-disable-next-line no-console
-    console.log('\n=== Run summary ===');
-    for (const s of summaries) {
+    console.log(`\nAuthorization: ${result.authorized.authorized ? 'AUTHORIZED' : 'NOT AUTHORIZED'} — ${result.authorized.reason}\n`);
+    for (const r of result.steps) {
+      const mark = r.status === 'ok' ? '✓' : r.status === 'paused' ? '⏸ (needs authorized target / human)' : r.status === 'skipped' ? '↷' : '✗';
       // eslint-disable-next-line no-console
-      console.log(
-        `${s.watchlistItemId} @ ${s.retailerId} [${s.mode}] -> ${s.outcome}${s.confirmationNumber ? ` (${s.confirmationNumber})` : ''}${s.detail ? ` — ${s.detail}` : ''}`,
-      );
+      console.log(`  ${mark} ${describeStep(r.step, r.index)}${r.detail ? ` — ${r.detail}` : ''}`);
     }
-    runtime.store.saveMetricsSnapshot(runtime.metrics.snapshot());
     // eslint-disable-next-line no-console
-    console.log('\n' + formatReport(buildSimulationReport(runtime.store, runtime.metrics)));
-    runtime.store.close();
+    console.log(result.completed ? '\nFlow completed.' : '\nFlow stopped before completion.');
+    logger.info('flow run finished', { flow: flow.name, completed: result.completed });
+
+    if (close && flags.get('dashboard') && flags.get('keep-alive')) {
+      // eslint-disable-next-line no-console
+      console.log('Dashboard still live — press Ctrl+C to exit.');
+    } else {
+      close?.();
+    }
     return;
   }
 

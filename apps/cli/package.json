@@ -5,10 +5,9 @@
   "type": "module",
   "main": "src/main.ts",
   "dependencies": {
-    "@pokebot/agent-orchestrator": "*",
-    "@pokebot/evaluation": "*",
+    "@pokebot/flow-builder": "*",
     "@pokebot/local-dashboard": "*",
     "@pokebot/observability": "*",
-    "@pokebot/watchlists": "*"
+    "@pokebot/persistence": "*"
   }
 }
